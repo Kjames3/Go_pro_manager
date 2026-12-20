@@ -1,7 +1,7 @@
-"""One-camera test for a HERO13 Black over Wi-Fi (COHN).
+"""Control one or more HERO13 Blacks over Wi-Fi (COHN).
 
   setup  - once per camera: Bluetooth pairing, join the router, save the login.
-  run    - live view window; R starts/stops recording, Q quits.
+  run    - grid of live views; R starts/stops all cameras, Space counts a take, Q quits.
 
 Recordings are made on the camera's SD card, then copied to the laptop and
 named after the camera. Nothing is ever deleted from the camera.
@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import datetime as dt
 import getpass
 import json
+import math
 import os
+import queue
 import re
 import sys
 import threading
@@ -32,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 COHN_DB = HERE / "cohn_db.json"  # camera logins (written by the GoPro SDK)
 NAMES = HERE / "cameras.json"  # friendly name -> last 4 digits of serial
 RECORDINGS = HERE / "recordings"
+WINDOW = "GoPro Manager"
 STATUS_BUSY, STATUS_ENCODING = "8", "10"
 VIDEO_PRESET_GROUP = 1000
 
@@ -48,8 +52,8 @@ def check_name(name: str) -> str:
     return name
 
 
-def next_take(folder: Path, name: str, day: str) -> int:
-    pattern = re.compile(rf"{re.escape(name)}_{day}_take(\d+)", re.IGNORECASE)
+def next_run(folder: Path, name: str, day: str) -> int:
+    pattern = re.compile(rf"{re.escape(name)}_{day}_run(\d+)", re.IGNORECASE)
     takes = [int(m.group(1)) for p in folder.glob("*") if (m := pattern.match(p.name))]
     return max(takes, default=0) + 1
 
@@ -138,7 +142,7 @@ class Recorder:
         self.camera.wait_until(recording=True)
         print("Recording...")
 
-    def stop(self) -> list[Path]:
+    def stop(self, run: int | None = None) -> list[Path]:
         self.camera.get("gopro/camera/shutter/stop", timeout=15)
         self.camera.wait_until(recording=False)
         self.active = False
@@ -153,11 +157,11 @@ class Recorder:
             return []
         self.folder.mkdir(parents=True, exist_ok=True)
         day = dt.date.today().isoformat()
-        take = next_take(self.folder, self.name, day)
+        run = run or next_run(self.folder, self.name, day)
         saved = []
         for index, camera_path in enumerate(new, 1):
             suffix = f"_part{index}" if len(new) > 1 else ""
-            destination = self.folder / f"{self.name}_{day}_take{take:02d}{suffix}.MP4"
+            destination = self.folder / f"{self.name}_{day}_run{run:02d}{suffix}.MP4"
             try:
                 self.camera.download(camera_path, destination)
                 saved.append(destination)
@@ -191,83 +195,274 @@ class Preview(threading.Thread):
             time.sleep(0.5)
 
 
-def show(name: str, preview: Preview, recording: bool, message: str) -> int:
-    live = preview.frame is not None and time.monotonic() - preview.last < 2
+# ---------------------------------------------------------------- cameras in the window
+class Station(threading.Thread):
+    """One camera. All its network calls run here, so the window never freezes."""
+
+    def __init__(self, name: str, camera: Camera, port: int, folder: Path = RECORDINGS) -> None:
+        super().__init__(daemon=True)
+        self.label, self.camera, self.port = name, camera, port
+        self.recorder = Recorder(camera, name, folder)
+        self.preview = Preview(port)
+        self.commands: queue.Queue = queue.Queue()
+        self.online = False
+        self.seen = False  # gets a tile once it has connected at least once
+        self.activity = ""  # "starting" or "saving" while busy
+        self.started = 0.0
+        self.frames_at_start = 0
+
+    def send(self, command: str, run: int = 0) -> None:
+        self.activity = "starting" if command == "start" else "saving" if command == "stop" else ""
+        self.commands.put((command, run))
+
+    def run(self) -> None:
+        next_ping = next_stream = 0.0
+        while True:
+            try:
+                command, number = self.commands.get(timeout=0.2)
+            except queue.Empty:
+                command, number = "", 0
+            if command == "quit":
+                break
+            if command:
+                self.execute(command, number)
+            now = time.monotonic()
+            if now < next_ping:
+                continue
+            next_ping = now + 3
+            self.ping()
+            # (Re)start the live view if it has gone quiet, e.g. after a dropout.
+            if self.online and now >= next_stream and now - self.preview.last > 5:
+                next_stream = now + 10
+                try:
+                    self.camera.get(f"gopro/camera/stream/start?port={self.port}")
+                except requests.RequestException as error:
+                    print(f"{self.label}: live view did not start (recording still works): {error}")
+        self.preview.running = False
+        try:
+            self.camera.get("gopro/camera/stream/stop", timeout=2)
+        except requests.RequestException:
+            pass
+
+    def ping(self) -> None:
+        """Keeps the camera awake and tracks whether it is reachable."""
+        try:
+            self.camera.get("gopro/camera/keep_alive", timeout=2)
+        except requests.RequestException:
+            if self.online:
+                print(f"{self.label}: lost contact (out of range?)")
+            self.online = False
+            return
+        if not self.online:
+            print(f"{self.label}: connected")
+        self.online = True
+        if not self.seen:
+            self.seen = True
+            self.preview.start()
+
+    def execute(self, command: str, run: int) -> None:
+        try:
+            if command == "start":
+                self.recorder.start()
+                self.started, self.frames_at_start = time.monotonic(), self.preview.count
+            else:
+                seconds = time.monotonic() - self.started
+                fps = (self.preview.count - self.frames_at_start) / max(seconds, 0.1)
+                print(f"{self.label}: live view while recording: {fps:.1f} frames/s over {seconds:.0f} s")
+                self.recorder.stop(run)
+        except (requests.RequestException, TimeoutError, OSError) as error:
+            print(f"{self.label}: camera command failed: {error}")
+        finally:
+            self.activity = ""
+
+
+class TakeLog:
+    """Pose takes marked during runs, saved to takes.csv so counts survive a restart."""
+
+    FIELDS = ["date", "run", "take", "clock", "camera", "seconds_into_video"]
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.rows: list[dict[str, str]] = []
+        if path.exists():
+            with open(path, newline="") as handle:
+                self.rows = list(csv.DictReader(handle))
+
+    def today(self, run: int | None = None) -> int:
+        """How many takes today, or in one of today's runs."""
+        day = dt.date.today().isoformat()
+        return len({(r["run"], r["take"]) for r in self.rows if r["date"] == day and run in (None, int(r["run"]))})
+
+    def last_run(self) -> int:
+        day = dt.date.today().isoformat()
+        return max((int(r["run"]) for r in self.rows if r["date"] == day), default=0)
+
+    def mark(self, run: int, offsets: dict[str, float]) -> int:
+        """Add a take, noting where it falls in each recording camera's video (approximate)."""
+        take = self.today(run) + 1
+        now = dt.datetime.now()
+        for camera, seconds in offsets.items():
+            self.rows.append(dict(zip(self.FIELDS, [
+                now.date().isoformat(), str(run), str(take), now.strftime("%H:%M:%S"), camera, f"{seconds:.1f}"])))
+        self.save()
+        return take
+
+    def undo(self, run: int) -> None:
+        day, last = dt.date.today().isoformat(), str(self.today(run))
+        self.rows = [r for r in self.rows if (r["date"], r["run"], r["take"]) != (day, str(run), last)]
+        self.save()
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, self.FIELDS)
+            writer.writeheader()
+            writer.writerows(self.rows)
+
+
+class Session:
+    """Starts and stops all cameras together under one shared run number."""
+
+    HELP = "R = start/stop all   SPACE = count a take   U = undo take   Q = quit"
+
+    def __init__(self, stations: list[Station], folder: Path = RECORDINGS) -> None:
+        self.stations = stations
+        self.log = TakeLog(folder / "takes.csv")
+        day = dt.date.today().isoformat()
+        on_disk = max(next_run(st.recorder.folder, st.label, day) for st in stations) - 1
+        self.run = max(on_disk, self.log.last_run())  # latest run today
+        self.message = self.HELP
+
+    def recording(self) -> list[Station]:
+        return [st for st in self.stations if st.recorder.active]
+
+    def counter(self) -> str:
+        if self.recording():
+            return f"RUN {self.run}   TAKES THIS RUN: {self.log.today(self.run)}   TODAY: {self.log.today()}"
+        return f"RUNS TODAY: {self.run}   TAKES TODAY: {self.log.today()}"
+
+    def mark(self) -> None:
+        offsets = {st.label: time.monotonic() - st.started for st in self.recording() if not st.activity}
+        if not offsets:
+            self.message = "Take NOT counted: start recording first (R)"
+            return
+        take = self.log.mark(self.run, offsets)
+        self.message = self.HELP
+        print(f"Run {self.run}: take {take} counted")
+
+    def undo(self) -> None:
+        if self.recording() and self.log.today(self.run):
+            self.log.undo(self.run)
+            print(f"Run {self.run}: removed the last take")
+
+    def toggle(self) -> None:
+        if any(st.activity for st in self.stations):
+            return  # still starting or saving
+        recording = self.recording()
+        if recording:
+            print(f"Run {self.run} finished with {self.log.today(self.run)} takes")
+            for st in recording:
+                st.send("stop", self.run)
+            self.message = self.HELP
+            return
+        ready = [st for st in self.stations if st.online]
+        missing = [st.label for st in self.stations if not st.online]
+        if not ready:
+            self.message = "No cameras connected"
+            return
+        # One number for every camera, so matching files are easy to find later.
+        self.run += 1
+        for st in ready:
+            st.send("start")
+        self.message = self.HELP
+        if missing:
+            self.message = f"NOT RECORDING: {', '.join(missing)}"
+            print(self.message)
+
+
+# ---------------------------------------------------------------- window
+def grid_layout(count: int, max_width: int = 1600, max_height: int = 900) -> tuple[int, int, int, int]:
+    """(columns, rows, tile width, tile height) with 16:9 tiles that fit the screen."""
+    columns = max(1, math.ceil(math.sqrt(count)))
+    rows = max(1, math.ceil(count / columns))
+    width = min(960, max_width // columns, (max_height // rows) * 16 // 9)
+    return columns, rows, width, width * 9 // 16
+
+
+def draw_tile(st: Station, width: int, height: int) -> np.ndarray:
+    frame = st.preview.frame
+    live = frame is not None and time.monotonic() - st.preview.last < 2
     if live:
-        canvas = cv2.resize(preview.frame, (960, 540))
+        tile = cv2.resize(frame, (width, height))
     else:
-        canvas = np.zeros((540, 960, 3), np.uint8)
-        cv2.putText(canvas, "No live view", (360, 270), cv2.FONT_HERSHEY_SIMPLEX, 1, (180, 180, 180), 2)
-    label = f"{name}  {'REC' if recording else 'idle'}"
-    color = (0, 0, 255) if recording else (255, 255, 255)
-    cv2.putText(canvas, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
-    cv2.putText(canvas, message, (20, 520), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-    cv2.imshow("GoPro test", canvas)
-    return cv2.waitKey(30) & 0xFF
+        tile = np.zeros((height, width, 3), np.uint8)
+        text = "No live view" if st.online else "OFFLINE"
+        cv2.putText(tile, text, (width // 2 - 80, height // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (180, 180, 180), 2)
+    state = st.activity.upper() or ("REC" if st.recorder.active else "idle")
+    if not st.online:
+        state += " (offline)"
+    color = (0, 0, 255) if st.recorder.active else (255, 255, 255)
+    cv2.putText(tile, f"{st.label}  {state}", (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+    return tile
+
+
+def compose(stations: list[Station], message: str, counter: str = "") -> np.ndarray:
+    shown = [st for st in stations if st.seen]
+    columns, rows, width, height = grid_layout(len(shown))
+    canvas = np.zeros((rows * height + 76, columns * width, 3), np.uint8)
+    for index, st in enumerate(shown):
+        row, column = divmod(index, columns)
+        canvas[row * height : (row + 1) * height, column * width : (column + 1) * width] = draw_tile(st, width, height)
+    if not shown:
+        cv2.putText(canvas, "Waiting for cameras...", (300, height // 2), cv2.FONT_HERSHEY_SIMPLEX, 1, (180, 180, 180), 2)
+    waiting = [st.label for st in stations if not st.seen]
+    if waiting:
+        message += f"   Waiting for: {', '.join(waiting)}"
+    cv2.putText(canvas, counter, (12, rows * height + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+    cv2.putText(canvas, message, (12, rows * height + 62), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    return canvas
 
 
 def run(args: argparse.Namespace) -> None:
     names = load_names()
-    if args.name not in names:
-        raise SystemExit(f"Unknown camera '{args.name}'. Set up so far: {', '.join(names) or 'none'}")
-    camera = Camera.from_saved(names[args.name])
-    try:
-        camera.status()
-    except requests.RequestException as error:
-        raise SystemExit(
-            f"Cannot reach the camera: {error}\nCheck it is on and this laptop is on the same router. "
-            "If the camera's address changed, run 'setup' again."
-        )
+    wanted = args.names or list(names)
+    unknown = [n for n in wanted if n not in names]
+    if unknown or not wanted:
+        problem = f"Unknown camera(s): {', '.join(unknown)}." if unknown else "No cameras set up yet; run 'setup' first."
+        raise SystemExit(f"{problem} Set up so far: {', '.join(names) or 'none'}")
+    # Each camera sends its live view to its own port.
+    stations = [Station(n, Camera.from_saved(names[n]), args.port + i) for i, n in enumerate(wanted)]
+    session = Session(stations, stations[0].recorder.folder)
+    for st in stations:
+        st.start()
 
-    preview = Preview(args.port)
-    preview.start()
-    recorder = Recorder(camera, args.name)
-    frames_at_start, started = 0, 0.0
-    help_text = "R = start/stop recording   Q = quit"
-    try:
-        camera.get(f"gopro/camera/stream/start?port={args.port}")
-    except requests.RequestException as error:
-        print(f"Live view did not start (recording still works): {error}")
-
-    next_ping = 0.0
+    quitting = stop_tried = False
     try:
         while True:
-            key = show(args.name, preview, recorder.active, help_text)
-            if time.monotonic() > next_ping:  # stops the camera from going to sleep
-                next_ping = time.monotonic() + 3
-                try:
-                    camera.get("gopro/camera/keep_alive", timeout=2)
-                except requests.RequestException:
-                    print("Lost contact with the camera (out of range?)")
-            if key == ord("q") or cv2.getWindowProperty("GoPro test", cv2.WND_PROP_VISIBLE) < 1:
-                break
-            if key != ord("r"):
-                continue
-            try:
-                if not recorder.active:
-                    recorder.start()
-                    frames_at_start, started = preview.count, time.monotonic()
-                else:
-                    seconds = time.monotonic() - started
-                    fps = (preview.count - frames_at_start) / max(seconds, 0.1)
-                    # This is the main thing the test needs to answer.
-                    print(f"Live view while recording: {fps:.1f} frames/s over {seconds:.0f} s")
-                    show(args.name, preview, False, "Stopping and copying... see the terminal")
-                    recorder.stop()
-            except (requests.RequestException, TimeoutError) as error:
-                print(f"Camera command failed: {error}")
+            cv2.imshow(WINDOW, compose(stations, session.message, session.counter()))
+            key = cv2.waitKey(30) & 0xFF
+            if key == ord("q") or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                quitting = True
+            elif key == ord("r") and not quitting:
+                session.toggle()
+            elif key == ord(" ") and not quitting:
+                session.mark()
+            elif key == ord("u") and not quitting:
+                session.undo()
+            if quitting and not any(st.activity for st in stations):
+                # Stop and save once; don't retry forever if a camera is out of range.
+                if stop_tried or not any(st.recorder.active for st in stations):
+                    break
+                stop_tried = True
+                session.toggle()
+                session.message = "Saving before exit..."
     finally:
-        preview.running = False
-        if recorder.active:
-            print("Stopping the recording before exit...")
-            try:
-                recorder.stop()
-            except Exception as error:  # last chance: tell the user, don't hide it
-                print(f"Could not stop it, check the camera: {error}")
-        try:
-            camera.get("gopro/camera/stream/stop", timeout=2)
-        except requests.RequestException:
-            pass
+        for st in stations:
+            if st.recorder.active:
+                print(f"{st.label}: may still be recording, check the camera and its SD card.")
+            st.send("quit")
+        for st in stations:
+            st.join(timeout=5)
         cv2.destroyAllWindows()
 
 
@@ -295,7 +490,7 @@ async def setup(args: argparse.Namespace) -> None:
     names[name] = serial
     NAMES.write_text(json.dumps(names, indent=2))
     print(f"Done. '{name}' (serial ...{serial}) is on the network at {address}.")
-    print(f"Next: python gopro_test.py run {name}")
+    print("Set up the other cameras the same way, then: python gopro_test.py run")
 
 
 def main() -> None:
@@ -306,8 +501,8 @@ def main() -> None:
     s.add_argument("--ssid", required=True, help="router's Wi-Fi name")
     s.add_argument("--serial", help="last 4 digits of the serial (needed if several cameras are on)")
     r = commands.add_parser("run", help="live view and record")
-    r.add_argument("name")
-    r.add_argument("--port", type=int, default=8554, help="UDP port for the live view")
+    r.add_argument("names", nargs="*", help="cameras to show (default: all that are set up)")
+    r.add_argument("--port", type=int, default=8554, help="first UDP port for live views")
     args = parser.parse_args()
     if args.command == "setup":
         asyncio.run(setup(args))

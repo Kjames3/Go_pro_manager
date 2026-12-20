@@ -1,10 +1,10 @@
 # Go_pro_manager
 Project in which multiple go_pro cameras can be synced, controlled and viewed
 
-## One-camera test (HERO13 Black, Wi-Fi)
+## Wi-Fi control for HERO13 Black
 
-`gopro_test.py` checks that one camera can be controlled through a travel router.
-It has not yet been run against a real camera.
+`gopro_test.py` shows and records one or more cameras through a travel router.
+It has not yet been run against a real camera. Test with one before using several.
 
 ### Install (once)
 ```powershell
@@ -21,20 +21,30 @@ If `py` is not found, use the full path to a Python 3.11-3.13 `python.exe`.
 3. On the camera: Preferences > Wireless Connections > Connect Device > GoPro Quik app
    (this puts it in Bluetooth pairing mode).
 
-### Set up the camera (once)
+### Set up each camera (once)
 ```powershell
 .venv\Scripts\python gopro_test.py setup FrontCam --ssid YourRouterName
 ```
-It asks for the router's Wi-Fi password. Run it again if the camera's address changes.
+Give each camera its own name. With several cameras switched on, add `--serial` and the
+last 4 digits of its serial number so the right one is paired. It asks for the router's Wi-Fi password. Run it again if the camera's address changes.
 
-### Test
+### Run
 ```powershell
-.venv\Scripts\python gopro_test.py run FrontCam
+.venv\Scripts\python gopro_test.py run
 ```
-Click the video window, then press **R** to start and stop recording and **Q** to quit.
+This opens every camera you have set up. Add names (`run FrontCam`) to open only some.
+The window adds a tile as each camera connects and resizes its grid to fit. Click it, then press
+**R** to start and stop all connected cameras and **Q** to quit. Files from the same recording share
+a run number. A warning names any camera that was offline and did not start.
 If Windows Firewall asks, allow Python on the network type your router is listed as.
 
-Files are saved to `recordings\` as `FrontCam_YYYY-MM-DD_take01.MP4`.
+Files are saved to `recordings\` as `FrontCam_YYYY-MM-DD_run01.MP4`.
+
+### Counting takes
+A **run** is one recording (R to start, R to stop). A **take** is one pose attempt inside a run:
+press **Space** each time someone blocks a camera to separate takes, or **U** to undo the last one.
+The bottom of the window shows both counts. Each take is saved to `recordings\\takes.csv` with its
+approximate position (within a second or two) in every camera's video.
 
 ### What to note during the test
 - Does the live view keep moving while recording? (The terminal prints frames/s on stop.)
