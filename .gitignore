@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+recordings/
+# Camera logins and certificates: never commit these.
+cohn_db.json
+*.crt
