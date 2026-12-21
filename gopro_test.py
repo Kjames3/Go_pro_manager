@@ -234,6 +234,8 @@ class Station(threading.Thread):
             # (Re)start the live view if it has gone quiet, e.g. after a dropout.
             if self.online and now >= next_stream and now - self.preview.last > 5:
                 next_stream = now + 10
+                if self.preview.last:
+                    print(f"{self.label}: live view stopped, restarting it")
                 try:
                     self.camera.get(f"gopro/camera/stream/start?port={self.port}")
                 except requests.RequestException as error:
