@@ -1,5 +1,6 @@
 """Control one or more HERO13 Blacks over Wi-Fi (COHN).
 
+  scan   - list GoPros in pairing range and their 4-digit IDs.
   setup  - once per camera: Bluetooth pairing, join the router, save the login.
   run    - grid of live views; R starts/stops all cameras, Space counts a take, click a name to rename it, Q quits.
 
@@ -564,6 +565,23 @@ def run(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------- setup
+async def scan(_: argparse.Namespace) -> None:
+    from bleak import BleakScanner
+
+    print("Looking for cameras over Bluetooth (15 seconds)...")
+    found = await BleakScanner.discover(timeout=15, return_adv=True)
+    cameras = sorted(
+        ((adv.local_name or dev.name or ""), adv.rssi)
+        for dev, adv in found.values()
+        if (adv.local_name or dev.name or "").lower().startswith("gopro")
+    )
+    for name, signal in cameras:
+        print(f"  {name}   (signal {signal} dBm; the ID to use is the last 4 digits)")
+    if not cameras:
+        print("No cameras found. Turn them on and check Bluetooth is enabled on this laptop.")
+    print("Already set up on this laptop:", ", ".join(f"{n} ({s})" for n, s in load_names().items()) or "none")
+
+
 async def setup(args: argparse.Namespace) -> None:
     from open_gopro import WirelessGoPro
     from returns.pipeline import is_successful
@@ -601,6 +619,7 @@ async def setup(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("scan", help="list cameras in range and their IDs")
     s = commands.add_parser("setup", help="pair a camera and join it to the router")
     s.add_argument("name", help="name for this camera, used in file names")
     s.add_argument("--ssid", help="router's Wi-Fi name (default: from wifi.json)")
@@ -609,7 +628,9 @@ def main() -> None:
     r.add_argument("names", nargs="*", help="cameras to show (default: all that are set up)")
     r.add_argument("--port", type=int, default=8554, help="first UDP port for live views")
     args = parser.parse_args()
-    if args.command == "setup":
+    if args.command == "scan":
+        asyncio.run(scan(args))
+    elif args.command == "setup":
         asyncio.run(setup(args))
     else:
         run(args)

@@ -4,16 +4,26 @@ Project in which multiple go_pro cameras can be synced, controlled and viewed
 ## Wi-Fi control for HERO13 Black
 
 `gopro_test.py` shows and records one or more cameras through a travel router.
-It has not yet been run against a real camera. Test with one before using several.
+It has been tested with two HERO13 Black cameras on a GL.iNet router.
 
-### Install (once)
+### Install (once per laptop)
+You need Windows, [Git](https://git-scm.com/download/win), and access to this private repository
+(ask the owner to add your GitHub account; Git will ask you to sign in). Then paste this one line
+into PowerShell:
 ```powershell
-py -3.13 -m venv .venv
+git clone -b camera-app https://github.com/Kjames3/Go_pro_manager.git; cd Go_pro_manager; .\install.cmd
 ```
+It installs Python if needed, then everything else. To update later, run `git pull` and `.\install.cmd`.
+
+### Quick start
 ```powershell
-.venv\Scripts\python -m pip install -r requirements.txt
+.\gopro scan
 ```
-If `py` is not found, use the full path to a Python 3.11-3.13 `python.exe`.
+lists the cameras in range and their 4-digit IDs. Then set up each camera once (see below) and use
+`.\gopro run`. The router login is already saved in `wifi.json`, so setup won't ask for it.
+
+**Set cameras up from one laptop only.** Setting a camera up again, on any laptop, gives it a new
+login, so the laptop that had it before must run `setup` for it again.
 
 ### Prepare
 1. Charge the camera, insert an SD card, update its firmware.
@@ -23,14 +33,14 @@ If `py` is not found, use the full path to a Python 3.11-3.13 `python.exe`.
 
 ### Set up each camera (once)
 ```powershell
-.venv\Scripts\python gopro_test.py setup FrontCam --ssid YourRouterName
+.\gopro setup FrontCam --serial 1234
 ```
 Give each camera its own name. With several cameras switched on, add `--serial` and the
 last 4 digits of its serial number so the right one is paired. It asks for the router's Wi-Fi password, unless `wifi.json` holds it (see below). Run it again if the camera's address changes.
 
 ### Run
 ```powershell
-.venv\Scripts\python gopro_test.py run
+.\gopro run
 ```
 This opens every camera you have set up. Add names (`run FrontCam`) to open only some.
 The window adds a tile as each camera connects and resizes its grid to fit. Click it, then press
