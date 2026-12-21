@@ -11,7 +11,7 @@ You need Windows, [Git](https://git-scm.com/download/win), and access to this pr
 (ask the owner to add your GitHub account; Git will ask you to sign in). Then paste this one line
 into PowerShell:
 ```powershell
-git clone -b camera-app https://github.com/Kjames3/Go_pro_manager.git; cd Go_pro_manager; .\install.cmd
+git clone https://github.com/Kjames3/Go_pro_manager.git; cd Go_pro_manager; .\install.cmd
 ```
 It installs Python if needed, then everything else. To update later, run `git pull` and `.\install.cmd`.
 
