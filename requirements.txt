@@ -1,0 +1,4 @@
+open-gopro==0.22.0
+opencv-python
+numpy
+requests
