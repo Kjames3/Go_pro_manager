@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs everything needed to run the GoPro manager on Ubuntu/Debian. Safe to run again.
-# Needs sudo for the system packages (you will be asked for your password).
+# It only uses sudo/apt for packages that are missing, and carries on if apt is broken.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -11,29 +11,53 @@ find_python() {
     return 1
 }
 
-echo "Installing system packages (Bluetooth and the video window libraries)..."
-sudo apt-get update -qq
-sudo apt-get install -y -qq bluez software-properties-common \
-    libgl1 libglib2.0-0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
-    libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
-
-if ! PYTHON=$(find_python); then
-    # Ubuntu 22.04 ships Python 3.10, but the GoPro libraries need 3.11 to 3.13.
-    echo "Python 3.11-3.13 not found. Adding the deadsnakes repository and installing Python 3.12..."
-    sudo add-apt-repository -y ppa:deadsnakes/ppa
-    sudo apt-get update -qq
-    sudo apt-get install -y -qq python3.12 python3.12-venv
-    PYTHON=python3.12
-fi
-# Ubuntu splits the venv module into its own package.
-if ! "$PYTHON" -c "import ensurepip" >/dev/null 2>&1; then
-    sudo apt-get install -y -qq "${PYTHON}-venv"
+# --- system packages (Bluetooth and the video window libraries), only the ones that are missing
+PACKAGES="bluez libgl1 libglib2.0-0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0"
+missing=""
+for p in $PACKAGES; do
+    dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
+done
+if [ -n "$missing" ]; then
+    echo "Installing system packages:$missing"
+    if ! { sudo apt-get update -qq && sudo apt-get install -y -qq $missing; }; then
+        echo
+        echo "WARNING: apt could not install:$missing"
+        echo "         (apt may have an unfinished update; that is a problem with this laptop's"
+        echo "         package system, not with this project.) Continuing without them."
+        echo
+    fi
 fi
 
-if [ ! -x .venv/bin/python ]; then
-    echo "Creating the Python environment..."
-    "$PYTHON" -m venv .venv
+# --- Python environment in .venv (the GoPro libraries need Python 3.11 to 3.13)
+ready=0
+if [ -x .venv/bin/python ]; then
+    ready=1
+elif PYTHON=$(find_python); then
+    echo "Creating the Python environment with $PYTHON..."
+    if ! "$PYTHON" -c "import ensurepip" >/dev/null 2>&1; then
+        sudo apt-get install -y -qq "${PYTHON}-venv" || true
+    fi
+    if "$PYTHON" -m venv .venv; then ready=1; else rm -rf .venv; fi
 fi
+if [ "$ready" = 0 ] && command -v conda >/dev/null 2>&1; then
+    echo "Creating the Python environment with conda (no apt needed)..."
+    if conda create -y -q -p .venv -c conda-forge --override-channels python=3.12; then ready=1; else rm -rf .venv; fi
+fi
+if [ "$ready" = 0 ]; then
+    # Ubuntu 22.04 ships Python 3.10, so add Python 3.12 from the deadsnakes repository.
+    echo "Installing Python 3.12 from the deadsnakes repository..."
+    if sudo add-apt-repository -y ppa:deadsnakes/ppa && sudo apt-get update -qq \
+        && sudo apt-get install -y -qq python3.12 python3.12-venv && python3.12 -m venv .venv; then
+        ready=1
+    else
+        rm -rf .venv
+    fi
+fi
+if [ "$ready" = 0 ]; then
+    echo "Could not set up Python 3.11-3.13. Install conda (miniconda) or fix apt, then run this again."
+    exit 1
+fi
+
 echo "Installing the libraries (a few minutes the first time)..."
 .venv/bin/python -m pip install --quiet --upgrade pip
 .venv/bin/python -m pip install --quiet -r requirements.txt
