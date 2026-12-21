@@ -1,7 +1,7 @@
 """Control one or more HERO13 Blacks over Wi-Fi (COHN).
 
   setup  - once per camera: Bluetooth pairing, join the router, save the login.
-  run    - grid of live views; R starts/stops all cameras, Space counts a take, Q quits.
+  run    - grid of live views; R starts/stops all cameras, Space counts a take, click a name to rename it, Q quits.
 
 Recordings are made on the camera's SD card, then copied to the laptop and
 named after the camera. Nothing is ever deleted from the camera.
@@ -26,6 +26,13 @@ from pathlib import Path
 
 # Must be set before cv2 is imported: keep the live view close to real time.
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "fflags;nobuffer|flags;low_delay")
+# A live view that skips a moment makes the video decoder print harmless errors; hide them.
+# Setting log levels from inside Python is not reliable on Windows, so send the decoder's
+# (C-level) error output to nowhere. Python's own messages and errors still show.
+sys.stderr.flush()
+_python_stderr = os.fdopen(os.dup(2), "w")
+os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+sys.stderr = _python_stderr
 
 import cv2
 import numpy as np
@@ -33,6 +40,7 @@ import requests
 
 HERE = Path(__file__).resolve().parent
 COHN_DB = HERE / "cohn_db.json"  # camera logins (written by the GoPro SDK)
+WIFI = HERE / "wifi.json"  # router name and password, so setup need not ask
 NAMES = HERE / "cameras.json"  # friendly name -> last 4 digits of serial
 RECORDINGS = HERE / "recordings"
 WINDOW = "GoPro Manager"
@@ -195,6 +203,16 @@ class Preview(threading.Thread):
             time.sleep(0.5)
 
 
+def rename_camera(station: "Station", new: str) -> None:
+    """Use a new name from now on: in the window, in file names, and in cameras.json."""
+    old, station.label, station.recorder.name = station.label, new, new
+    if station.serial:
+        names = {n: s for n, s in load_names().items() if s != station.serial}
+        names[new] = station.serial
+        NAMES.write_text(json.dumps(names, indent=2))
+    print(f"Renamed {old} to {new} (files saved earlier keep the old name)")
+
+
 # ---------------------------------------------------------------- cameras in the window
 class Station(threading.Thread):
     """One camera. All its network calls run here, so the window never freezes."""
@@ -202,6 +220,7 @@ class Station(threading.Thread):
     def __init__(self, name: str, camera: Camera, port: int, folder: Path = RECORDINGS) -> None:
         super().__init__(daemon=True)
         self.label, self.camera, self.port = name, camera, port
+        self.serial = ""  # last 4 digits of the camera's serial; set when loaded from cameras.json
         self.recorder = Recorder(camera, name, folder)
         self.preview = Preview(port)
         self.commands: queue.Queue = queue.Queue()
@@ -232,19 +251,23 @@ class Station(threading.Thread):
             next_ping = now + 3
             self.ping()
             # (Re)start the live view if it has gone quiet, e.g. after a dropout.
-            if self.online and now >= next_stream and now - self.preview.last > 5:
-                next_stream = now + 10
+            quiet_limit = 3 if self.recorder.active else 5
+            if self.online and now >= next_stream and now - self.preview.last > quiet_limit:
+                next_stream = now + (4 if self.recorder.active else 10)
                 if self.preview.last:
                     print(f"{self.label}: live view stopped, restarting it")
-                try:
-                    self.camera.get(f"gopro/camera/stream/start?port={self.port}")
-                except requests.RequestException as error:
-                    print(f"{self.label}: live view did not start (recording still works): {error}")
+                self.start_stream()
         self.preview.running = False
         try:
             self.camera.get("gopro/camera/stream/stop", timeout=2)
         except requests.RequestException:
             pass
+
+    def start_stream(self) -> None:
+        try:
+            self.camera.get(f"gopro/camera/stream/start?port={self.port}")
+        except requests.RequestException as error:
+            print(f"{self.label}: live view did not start (recording still works): {error}")
 
     def ping(self) -> None:
         """Keeps the camera awake and tracks whether it is reachable."""
@@ -267,6 +290,9 @@ class Station(threading.Thread):
             if command == "start":
                 self.recorder.start()
                 self.started, self.frames_at_start = time.monotonic(), self.preview.count
+                # The camera drops the live view when recording begins, so bring it back at once.
+                time.sleep(1)
+                self.start_stream()
             else:
                 seconds = time.monotonic() - self.started
                 fps = (self.preview.count - self.frames_at_start) / max(seconds, 0.1)
@@ -334,6 +360,37 @@ class Session:
         on_disk = max(next_run(st.recorder.folder, st.label, day) for st in stations) - 1
         self.run = max(on_disk, self.log.last_run())  # latest run today
         self.message = self.HELP
+        self.editing: Station | None = None  # camera whose name is being typed
+        self.buffer = ""
+
+    def begin_rename(self, station: Station) -> None:
+        if self.recording() or any(st.activity for st in self.stations):
+            self.message = "Can't rename while recording or saving"
+            return
+        self.editing, self.buffer = station, station.label
+        self.message = "Type the new name   ENTER = save   ESC = cancel"
+
+    def edit_key(self, key: int) -> None:
+        """Handle a key press while a name is being typed."""
+        station = self.editing
+        if station is None:
+            return
+        if key == 27:  # Esc
+            self.editing, self.message = None, self.HELP
+        elif key in (8, 127):  # Backspace
+            self.buffer = self.buffer[:-1]
+        elif key in (13, 10):  # Enter
+            new = self.buffer.strip()
+            taken = {st.label.lower() for st in self.stations if st is not station}
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", new):
+                self.message = "Names may only use letters, numbers, - and _ (ESC = cancel)"
+            elif new.lower() in taken:
+                self.message = f"'{new}' is already used by another camera"
+            else:
+                rename_camera(station, new)
+                self.editing, self.message = None, self.HELP
+        elif 32 <= key < 127 and len(self.buffer) < 24:
+            self.buffer += chr(key)
 
     def recording(self) -> list[Station]:
         return [st for st in self.stations if st.recorder.active]
@@ -391,7 +448,7 @@ def grid_layout(count: int, max_width: int = 1600, max_height: int = 900) -> tup
     return columns, rows, width, width * 9 // 16
 
 
-def draw_tile(st: Station, width: int, height: int) -> np.ndarray:
+def draw_tile(st: Station, width: int, height: int, text: str | None = None) -> np.ndarray:
     frame = st.preview.frame
     live = frame is not None and time.monotonic() - st.preview.last < 2
     if live:
@@ -404,17 +461,22 @@ def draw_tile(st: Station, width: int, height: int) -> np.ndarray:
     if not st.online:
         state += " (offline)"
     color = (0, 0, 255) if st.recorder.active else (255, 255, 255)
-    cv2.putText(tile, f"{st.label}  {state}", (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+    if text is not None:  # name being typed
+        cv2.rectangle(tile, (6, 6), (width - 6, 46), (0, 0, 0), -1)
+        cv2.putText(tile, text + "_", (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+    else:
+        cv2.putText(tile, f"{st.label}  {state}", (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
     return tile
 
 
-def compose(stations: list[Station], message: str, counter: str = "") -> np.ndarray:
+def compose(stations: list[Station], message: str, counter: str = "", editing: "Station | None" = None, typed: str = "") -> np.ndarray:
     shown = [st for st in stations if st.seen]
     columns, rows, width, height = grid_layout(len(shown))
     canvas = np.zeros((rows * height + 76, columns * width, 3), np.uint8)
     for index, st in enumerate(shown):
         row, column = divmod(index, columns)
-        canvas[row * height : (row + 1) * height, column * width : (column + 1) * width] = draw_tile(st, width, height)
+        canvas[row * height : (row + 1) * height, column * width : (column + 1) * width] = draw_tile(
+            st, width, height, typed if st is editing else None)
     if not shown:
         cv2.putText(canvas, "Waiting for cameras...", (300, height // 2), cv2.FONT_HERSHEY_SIMPLEX, 1, (180, 180, 180), 2)
     waiting = [st.label for st in stations if not st.seen]
@@ -423,6 +485,17 @@ def compose(stations: list[Station], message: str, counter: str = "") -> np.ndar
     cv2.putText(canvas, counter, (12, rows * height + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
     cv2.putText(canvas, message, (12, rows * height + 62), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
     return canvas
+
+
+def tile_at(stations: list[Station], x: int, y: int) -> Station | None:
+    """The camera whose name (top-left of its tile) is at this point in the window."""
+    shown = [st for st in stations if st.seen]
+    columns, _, width, height = grid_layout(len(shown))
+    column, row = x // width, y // height
+    index = row * columns + column
+    if column < columns and index < len(shown) and (x % width) < min(width, 420) and (y % height) < 52:
+        return shown[index]
+    return None
 
 
 def run(args: argparse.Namespace) -> None:
@@ -434,16 +507,38 @@ def run(args: argparse.Namespace) -> None:
         raise SystemExit(f"{problem} Set up so far: {', '.join(names) or 'none'}")
     # Each camera sends its live view to its own port.
     stations = [Station(n, Camera.from_saved(names[n]), args.port + i) for i, n in enumerate(wanted)]
+    for st in stations:
+        st.serial = names[st.label]
     session = Session(stations, stations[0].recorder.folder)
+    clicks: list[tuple[int, int]] = []
+
+    def on_mouse(event: int, x: int, y: int, *_: object) -> None:
+        if event == cv2.EVENT_LBUTTONDOWN:
+            clicks.append((x, y))
+
     for st in stations:
         st.start()
 
-    quitting = stop_tried = False
+    quitting = stop_tried = mouse_ready = False
     try:
         while True:
-            cv2.imshow(WINDOW, compose(stations, session.message, session.counter()))
+            cv2.imshow(WINDOW, compose(stations, session.message, session.counter(), session.editing, session.buffer))
+            if not mouse_ready:
+                try:
+                    cv2.setMouseCallback(WINDOW, on_mouse)
+                    mouse_ready = True
+                except cv2.error:
+                    pass
+            while clicks:
+                if (hit := tile_at(stations, *clicks.pop())) and not quitting:
+                    session.begin_rename(hit)
             key = cv2.waitKey(30) & 0xFF
-            if key == ord("q") or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                quitting = True
+            elif session.editing:  # typing a name: keys are letters, not commands
+                if key != 255:
+                    session.edit_key(key)
+            elif key == ord("q"):
                 quitting = True
             elif key == ord("r") and not quitting:
                 session.toggle()
@@ -474,12 +569,20 @@ async def setup(args: argparse.Namespace) -> None:
     from returns.pipeline import is_successful
 
     name = check_name(args.name)
-    password = getpass.getpass(f"Wi-Fi password for '{args.ssid}': ")
+    ssid, password = args.ssid, ""
+    saved = json.loads(WIFI.read_text()) if WIFI.exists() else {}
+    ssid = ssid or saved.get("ssid", "")
+    if not ssid:
+        raise SystemExit("Give the router's name with --ssid, or put it in wifi.json")
+    if ssid == saved.get("ssid") and saved.get("password") and "PUT-" not in saved["password"]:
+        password = saved["password"]
+    else:
+        password = getpass.getpass(f"Wi-Fi password for '{ssid}': ")
     print("Looking for the camera over Bluetooth...")
     async with WirelessGoPro(target=args.serial, interfaces={WirelessGoPro.Interface.BLE}, cohn_db=COHN_DB) as gopro:
         saved = await gopro.cohn.is_configured
         if not saved:
-            joined = await gopro.access_point.connect(args.ssid, password)
+            joined = await gopro.access_point.connect(ssid, password)
             if not is_successful(joined):
                 print(f"Joining the network reported a problem, checking anyway: {joined.failure()}")
         result = await gopro.cohn.configure(force_reprovision=not saved)
@@ -500,7 +603,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     s = commands.add_parser("setup", help="pair a camera and join it to the router")
     s.add_argument("name", help="name for this camera, used in file names")
-    s.add_argument("--ssid", required=True, help="router's Wi-Fi name")
+    s.add_argument("--ssid", help="router's Wi-Fi name (default: from wifi.json)")
     s.add_argument("--serial", help="last 4 digits of the serial (needed if several cameras are on)")
     r = commands.add_parser("run", help="live view and record")
     r.add_argument("names", nargs="*", help="cameras to show (default: all that are set up)")

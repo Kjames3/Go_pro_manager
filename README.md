@@ -26,7 +26,7 @@ If `py` is not found, use the full path to a Python 3.11-3.13 `python.exe`.
 .venv\Scripts\python gopro_test.py setup FrontCam --ssid YourRouterName
 ```
 Give each camera its own name. With several cameras switched on, add `--serial` and the
-last 4 digits of its serial number so the right one is paired. It asks for the router's Wi-Fi password. Run it again if the camera's address changes.
+last 4 digits of its serial number so the right one is paired. It asks for the router's Wi-Fi password, unless `wifi.json` holds it (see below). Run it again if the camera's address changes.
 
 ### Run
 ```powershell
@@ -39,6 +39,11 @@ a run number. A warning names any camera that was offline and did not start.
 If Windows Firewall asks, allow Python on the network type your router is listed as.
 
 Files are saved to `recordings\` as `FrontCam_YYYY-MM-DD_run01.MP4`.
+
+### Renaming a camera
+Click a camera's name in the top-left of its tile, type the new name and press **Enter** (**Esc**
+cancels). Names may use letters, numbers, `-` and `_`, and can't be changed while recording.
+The new name is saved and used in file names from then on; earlier files keep their old names.
 
 ### Counting takes
 A **run** is one recording (R to start, R to stop). A **take** is one pose attempt inside a run:
@@ -58,3 +63,7 @@ approximate position (within a second or two) in every camera's video.
 - **"No live view":** check Windows Firewall first. Marking the router's network as Private helps.
 - **Camera address changed:** run `setup` again. It refreshes the address and keeps the login.
 - **Window says "Not Responding" after stopping:** expected while files copy. Watch the terminal.
+
+### Saving the router login (optional)
+Put the router's name and password in `wifi.json` and `setup` stops asking for them. The file is plain
+text, so only do this in a private repository, and change the router password if it is ever shared.
