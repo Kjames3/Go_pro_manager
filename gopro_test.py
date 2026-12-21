@@ -565,6 +565,36 @@ def run(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------- setup
+def no_wifi_driver():
+    """A stand-in for the GoPro library's own Wi-Fi driver, which we never use.
+
+    Setup talks over Bluetooth and the router, so we don't want the library demanding
+    a Wi-Fi adapter, a sudo password or an English-language system.
+    """
+    from open_gopro.network.wifi.controller import SsidState, WifiController
+
+    class NoWifi(WifiController):
+        async def connect(self, ssid, password, timeout=15):
+            return False
+
+        async def disconnect(self):
+            return True
+
+        def current(self):
+            return None, SsidState.DISCONNECTED
+
+        def available_interfaces(self):
+            return ["none"]
+
+        def power(self, power):
+            return True
+
+        @property
+        def is_on(self):
+            return False
+
+    return NoWifi
+
 async def scan(_: argparse.Namespace) -> None:
     from bleak import BleakScanner
 
@@ -597,7 +627,9 @@ async def setup(args: argparse.Namespace) -> None:
     else:
         password = getpass.getpass(f"Wi-Fi password for '{ssid}': ")
     print("Looking for the camera over Bluetooth...")
-    async with WirelessGoPro(target=args.serial, interfaces={WirelessGoPro.Interface.BLE}, cohn_db=COHN_DB) as gopro:
+    async with WirelessGoPro(
+        target=args.serial, interfaces={WirelessGoPro.Interface.BLE}, cohn_db=COHN_DB, wifi_adapter=no_wifi_driver()
+    ) as gopro:
         saved = await gopro.cohn.is_configured
         if not saved:
             joined = await gopro.access_point.connect(ssid, password)

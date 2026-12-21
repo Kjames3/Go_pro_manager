@@ -15,6 +15,16 @@ git clone https://github.com/Kjames3/Go_pro_manager.git; cd Go_pro_manager; .\in
 ```
 It installs Python if needed, then everything else. To update later, run `git pull` and `.\install.cmd`.
 
+### Install on Ubuntu 22.04 (Linux)
+Open a terminal, then paste this one line (it asks for your password to install system packages,
+and adds Python 3.12 from the deadsnakes repository because Ubuntu 22.04 ships 3.10):
+```bash
+git clone https://github.com/Kjames3/Go_pro_manager.git && cd Go_pro_manager && bash install.sh
+```
+On Linux, use `./gopro.sh` wherever this guide says `.\gopro`. This has not been tested on a Linux
+laptop yet, so tell the owner if a step fails. If the live view stays black, allow the cameras'
+video through the firewall (`sudo ufw allow from 192.168.0.0/16 to any proto udp`).
+
 ### Quick start
 ```powershell
 .\gopro scan
