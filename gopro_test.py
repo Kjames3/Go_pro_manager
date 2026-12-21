@@ -612,6 +612,33 @@ async def scan(_: argparse.Namespace) -> None:
     print("Already set up on this laptop:", ", ".join(f"{n} ({s})" for n, s in load_names().items()) or "none")
 
 
+def patient_cohn(cohn_db: Path):
+    """A COHN feature that waits its turn.
+
+    The GoPro library starts asking the camera for its COHN status the moment Bluetooth
+    connects, while it is still sending its own start-up commands. On some computers
+    (seen on Ubuntu) the camera's answers get mixed up and opening fails with "received
+    incorrect response". This version waits until the start-up commands are finished.
+    """
+    from open_gopro.features import CohnFeature
+    from tinydb import TinyDB
+
+    class PatientCohn(CohnFeature):
+        def __init__(self) -> None:
+            super().__init__(TinyDB(cohn_db, indent=4))
+            self._my_turn = asyncio.Event()
+
+        async def _track_status(self) -> None:
+            await self._my_turn.wait()
+            await super()._track_status()
+
+        async def wait_until_ready(self) -> None:
+            self._my_turn.set()  # the library calls this once its own commands are done
+            await super().wait_until_ready()
+
+    return PatientCohn()
+
+
 async def setup(args: argparse.Namespace) -> None:
     from open_gopro import WirelessGoPro
     from returns.pipeline import is_successful
@@ -627,9 +654,11 @@ async def setup(args: argparse.Namespace) -> None:
     else:
         password = getpass.getpass(f"Wi-Fi password for '{ssid}': ")
     print("Looking for the camera over Bluetooth...")
-    async with WirelessGoPro(
+    camera = WirelessGoPro(
         target=args.serial, interfaces={WirelessGoPro.Interface.BLE}, cohn_db=COHN_DB, wifi_adapter=no_wifi_driver()
-    ) as gopro:
+    )
+    camera.cohn = patient_cohn(COHN_DB)
+    async with camera as gopro:
         saved = await gopro.cohn.is_configured
         if not saved:
             joined = await gopro.access_point.connect(ssid, password)
